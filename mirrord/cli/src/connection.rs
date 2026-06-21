@@ -1,4 +1,4 @@
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, ops::Not, time::Duration};
 
 use mirrord_analytics::Reporter;
 use mirrord_config::{
@@ -9,7 +9,10 @@ use mirrord_config::{
 };
 use mirrord_intproxy::agent_conn::AgentConnectInfo;
 use mirrord_kube::{
-    api::{container::ContainerConfig, kubernetes::KubernetesAPI},
+    api::{
+        container::ContainerConfig,
+        kubernetes::{KubernetesAPI, apiserver_version},
+    },
     error::KubeApiError,
     resolved::ResolvedTarget,
 };
@@ -66,7 +69,7 @@ async fn try_connect_using_operator<P, R>(
     analytics: &mut R,
     branch_name: Option<String>,
     mirrord_for_ci: Option<&MirrordCi>,
-) -> CliResult<Option<OperatorSessionConnection>>
+) -> CliResult<Option<(OperatorSessionConnection, (u16, u16))>>
 where
     P: Progress,
     R: Reporter,
@@ -150,6 +153,12 @@ where
             .clone()
             .unwrap_or(Target::Targetless);
 
+        if layer_config.feature.magic.auto_mount {
+            progress.warning(
+                "auto_mount: skipped in multi-cluster mode (target is resolved server-side)",
+            );
+        }
+
         api.connect_in_multi_cluster_session(
             &target_config,
             layer_config,
@@ -172,6 +181,10 @@ where
         .await
         .map_err(CliError::OperatorTargetResolution)?;
 
+        if layer_config.feature.magic.auto_mount {
+            apply_auto_mount_for_target(layer_config, &target, api.client(), progress).await;
+        }
+
         api.connect_in_new_session(
             target,
             layer_config,
@@ -185,7 +198,18 @@ where
 
     operator_subtask.success(Some("using operator"));
 
-    Ok(Some(connection))
+    let api_version = apiserver_version(api.client())
+        .await
+        .map_err(|error| CliError::friendlier_error_or_else(error, CliError::CreateAgentFailed))?;
+
+    Ok(Some((connection, api_version)))
+}
+
+pub(crate) struct ConnectData {
+    pub(crate) info: AgentConnectInfo,
+    pub(crate) connection: Connection<Client>,
+    /// Kube apiserver version (major, minor).
+    pub(crate) api_version: (u16, u16),
 }
 
 /// 1. If mirrord-operator is explicitly enabled in the given [`LayerConfig`], makes a connection
@@ -203,8 +227,8 @@ pub(crate) async fn create_and_connect<P: Progress, R: Reporter>(
     analytics: &mut R,
     branch_name: Option<String>,
     mirrord_for_ci: Option<&MirrordCi>,
-) -> CliResult<(AgentConnectInfo, Connection<Client>)> {
-    if let Some(connection) =
+) -> CliResult<ConnectData> {
+    if let Some((connection, api_version)) =
         try_connect_using_operator(config, progress, analytics, branch_name, mirrord_for_ci).await?
     {
         if config.agent
@@ -217,15 +241,20 @@ pub(crate) async fn create_and_connect<P: Progress, R: Reporter>(
                  Agent configuration is managed by the cluster admin.",
             );
         }
-        return Ok((
-            AgentConnectInfo::Operator(connection.session),
-            connection.conn,
-        ));
+        return Ok(ConnectData {
+            info: AgentConnectInfo::Operator(connection.session),
+            connection: Connection::from_channel(connection.conn),
+            api_version,
+        });
     }
 
     process_config_oss(config, progress)?;
 
     let k8s_api = KubernetesAPI::create(config, progress)
+        .await
+        .map_err(|error| CliError::friendlier_error_or_else(error, CliError::CreateAgentFailed))?;
+
+    let api_version = apiserver_version(k8s_api.client())
         .await
         .map_err(|error| CliError::friendlier_error_or_else(error, CliError::CreateAgentFailed))?;
 
@@ -235,6 +264,31 @@ pub(crate) async fn create_and_connect<P: Progress, R: Reporter>(
         .map_err(|fail| CliError::friendlier_error_or_else(fail, CliError::CreateAgentFailed))
         .inspect_err(|fail| tracing::debug!(?fail, "Failed to detect OpenShift!"))
         .ok();
+
+    let auto_mount_target = config
+        .feature
+        .magic
+        .auto_mount
+        .then(|| config.target.path.clone())
+        .flatten()
+        .filter(|target| matches!(target, Target::Targetless).not());
+
+    if let Some(target_path) = auto_mount_target {
+        match ResolvedTarget::new(
+            k8s_api.client(),
+            &target_path,
+            config.target.namespace.as_deref(),
+        )
+        .await
+        {
+            Ok(target) => {
+                apply_auto_mount_for_target(config, &target, k8s_api.client(), progress).await
+            }
+            Err(error) => {
+                tracing::debug!(%error, "auto_mount: failed to resolve target, skipping")
+            }
+        }
+    }
 
     let agent_container_config = ContainerConfig::default();
 
@@ -258,10 +312,34 @@ pub(crate) async fn create_and_connect<P: Progress, R: Reporter>(
             .map_err(|error| {
                 CliError::friendlier_error_or_else(error, CliError::AgentConnectionFailed)
             })?,
-    )
-    .await;
+    );
 
-    Ok((AgentConnectInfo::DirectKubernetes(agent_connect_info), conn))
+    Ok(ConnectData {
+        info: AgentConnectInfo::DirectKubernetes(agent_connect_info),
+        connection: conn,
+        api_version,
+    })
+}
+
+/// Resolves `target`'s pod spec and applies `feature.magic.auto_mount` to `config`, adding the
+/// target container's volume-mount paths to `feature.fs.read_only`.
+///
+/// auto_mount is a best-effort convenience, so any failure to resolve the pod spec is logged and
+/// ignored rather than aborting the session.
+async fn apply_auto_mount_for_target<P: Progress>(
+    config: &mut LayerConfig,
+    target: &ResolvedTarget<false>,
+    client: &kube::Client,
+    progress: &P,
+) {
+    match target.resolve_pod_spec(client).await {
+        Ok(Some(pod_spec)) => config.apply_auto_mount(pod_spec.as_ref(), target.container()),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(?error, "failed to resolve target pod spec");
+            progress.warning("auto_mount: failed to resolve target pod spec, skipping")
+        }
+    }
 }
 
 /// Verifies and adjusts the [`LayerConfig`] after we've determined that this run does not use the
@@ -322,10 +400,7 @@ fn process_config_oss<P: Progress>(config: &mut LayerConfig, progress: &mut P) -
         _ => (),
     };
 
-    config.experimental.non_blocking_tcp_connect =
-        config.experimental.non_blocking_tcp_connect.or(Some(true));
-
-    config.experimental.sip_utils = config.experimental.sip_utils.or(Some(true));
+    config.experimental.disable_reuseaddr = config.experimental.disable_reuseaddr.or(Some(true));
 
     Ok(())
 }

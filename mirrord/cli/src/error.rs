@@ -623,9 +623,9 @@ pub(crate) enum CliError {
     #[diagnostic(help("Use `mirrord preview status` to see available preview environments."))]
     PreviewNotFound(String),
 
-    #[error("Environment key is required for this command")]
+    #[error("Session key is required for this command")]
     #[diagnostic(help("Specify the key using --key <key> or set it in your mirrord config file."))]
-    PreviewKeyRequired,
+    SessionKeyRequired,
 
     /// Errors produced by the `mirrord up` command.
     #[error(transparent)]
@@ -633,7 +633,6 @@ pub(crate) enum CliError {
     Up(#[from] UpCliError),
 
     /// Errors produced by the `mirrord ui` command.
-    #[cfg(unix)]
     #[error("Session monitor UI error: {0}")]
     #[diagnostic(help("Check that no other process is using the port and try again."))]
     UiError(String),
@@ -643,6 +642,13 @@ pub(crate) enum CliError {
         "Check that `~/.mirrord/credentials` exists and is readable.{GENERAL_HELP}"
     ))]
     CredentialStore(#[from] CredentialStoreError),
+
+    #[error("Failed to subscribe to operator events: {0}")]
+    #[diagnostic(help(
+        "Please check that the mirrord operator is installed and that your Kubernetes user is \
+        allowed to `watch` `events.operator.metalbear.co`.{GENERAL_HELP}"
+    ))]
+    SubscribeError(String),
 }
 
 impl CliError {
@@ -746,7 +752,6 @@ impl From<OperatorApiError> for CliError {
                 operation: operation.to_string(),
             },
             OperatorApiError::InvalidBackoff(fail) => Self::InvalidBackoff(fail.to_string()),
-            OperatorApiError::ProtocolError(error) => Self::from(error),
             OperatorApiError::ApiKey(fail) => Self::ApiKey(fail),
             OperatorApiError::SerdeJson(fail) => Self::JsonSerializeError(fail),
             OperatorApiError::TargetResolutionFailed(msg) => {

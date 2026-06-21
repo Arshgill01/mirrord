@@ -1,13 +1,15 @@
 //! # mirrord UI (Session Monitor)
 //!
-//! The `mirrord ui` command launches a web-based session monitor that aggregates events from all
-//! active mirrord sessions. It watches `~/.mirrord/sessions/` for Unix socket files, connects
-//! to each session's HTTP API, and serves a React frontend plus REST/SSE/WebSocket endpoints on
-//! localhost.
+//! The `mirrord ui` command launches a web-based session monitor that aggregates events from
+//! all active mirrord sessions. It watches `~/.mirrord/sessions/` for session sentinel files
+//! (`.sock` on unix, `.pipe` on windows), connects to each session's HTTP API over its
+//! transport (Unix domain socket or named pipe), and serves a React frontend plus
+//! REST/SSE/WebSocket endpoints on localhost.
 
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
     convert::Infallible,
+    fs::File,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
@@ -26,7 +28,7 @@ use axum::{
     routing::{get, post},
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
-use eventsource_stream::Eventsource;
+use fs4::fs_std::FileExt;
 use futures::stream::StreamExt as _;
 use k8s_openapi::api::authentication::v1::SelfSubjectReview;
 use kube::{Api, Client, api::PostParams};
@@ -34,7 +36,8 @@ use mirrord_operator::crd::{
     MirrordOperatorCrd, OPERATOR_STATUS_NAME, Session, SessionHttpFilter, TARGETLESS_TARGET_NAME,
 };
 use mirrord_session_monitor_client::{
-    SessionError, connect_to_session, session_socket_entries, sessions_dir,
+    SESSION_SENTINEL_EXTENSION, SessionClient, SessionEndpoint, connect_to_session,
+    session_endpoints, sessions_dir,
 };
 use mirrord_session_monitor_protocol::SessionInfo;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -210,10 +213,10 @@ fn parse_session_target(target: &str) -> Option<OperatorSessionTarget> {
 
 #[derive(Clone, Debug)]
 struct TrackedSession {
-    socket_path: PathBuf,
+    endpoint: SessionEndpoint,
     info: SessionInfo,
     events: Vec<serde_json::Value>,
-    client: reqwest::Client,
+    client: SessionClient,
 }
 
 impl Serialize for TrackedSession {
@@ -282,32 +285,6 @@ async fn token_auth(
     StatusCode::UNAUTHORIZED.into_response()
 }
 
-/// Opens an SSE connection to a session's Unix socket /events endpoint and returns
-/// a pinned `Eventsource` stream that yields parsed SSE events.
-async fn open_sse_stream(
-    client: &reqwest::Client,
-) -> Result<
-    std::pin::Pin<
-        Box<
-            dyn futures::Stream<
-                    Item = Result<
-                        eventsource_stream::Event,
-                        eventsource_stream::EventStreamError<reqwest::Error>,
-                    >,
-                > + Send,
-        >,
-    >,
-    SessionError,
-> {
-    let resp = client
-        .get("http://localhost/events")
-        .header("accept", "text/event-stream")
-        .send()
-        .await?;
-    let byte_stream = resp.bytes_stream();
-    Ok(Box::pin(byte_stream.eventsource()))
-}
-
 /// Appends parsed SSE values to the session's event buffer, capping at
 /// [`MAX_EVENTS_PER_SESSION`].
 async fn buffer_session_events(session_id: &str, values: Vec<serde_json::Value>, state: &AppState) {
@@ -324,8 +301,8 @@ async fn buffer_session_events(session_id: &str, values: Vec<serde_json::Value>,
 }
 
 /// Connects to a session's SSE /events endpoint and buffers events into the shared state.
-async fn stream_session_events(session_id: String, client: reqwest::Client, state: Arc<AppState>) {
-    let mut sse_stream = match open_sse_stream(&client).await {
+async fn stream_session_events(session_id: String, client: SessionClient, state: Arc<AppState>) {
+    let mut sse_stream = match client.open_event_stream().await {
         Ok(s) => s,
         Err(err) => {
             warn!(%session_id, ?err, "Failed to open SSE stream");
@@ -348,37 +325,37 @@ async fn stream_session_events(session_id: String, client: reqwest::Client, stat
 
     info!(%session_id, "Session stream disconnected, removing");
     if let Some(session) = state.sessions.read().await.get(&session_id)
-        && let Err(err) = std::fs::remove_file(&session.socket_path)
+        && let Err(err) = std::fs::remove_file(&session.endpoint.sentinel_path)
     {
-        warn!(%session_id, ?err, "Failed to remove session socket");
+        warn!(%session_id, ?err, "Failed to remove session sentinel");
     }
     remove_session(&session_id, &state).await;
 }
 
 async fn scan_existing_sessions(sessions_dir: &std::path::Path, state: &Arc<AppState>) {
-    for (session_id, socket_path) in session_socket_entries(sessions_dir) {
-        add_session(session_id, socket_path, state.clone()).await;
+    for (session_id, endpoint) in session_endpoints(sessions_dir) {
+        add_session(session_id, endpoint, state.clone()).await;
     }
 }
 
-async fn add_session(session_id: String, socket_path: PathBuf, state: Arc<AppState>) {
+async fn add_session(session_id: String, endpoint: SessionEndpoint, state: Arc<AppState>) {
     if state.sessions.read().await.contains_key(&session_id) {
         return;
     }
 
-    let connection = match connect_to_session(&socket_path).await {
+    let connection = match connect_to_session(&endpoint.sentinel_path).await {
         Ok(connection) => connection,
         Err(err) => {
-            debug!(%session_id, ?err, "Could not fetch session info, removing stale socket");
-            if let Err(err) = std::fs::remove_file(&socket_path) {
-                warn!(%session_id, ?err, "Failed to remove stale socket");
+            debug!(%session_id, ?err, "Could not fetch session info, removing stale sentinel");
+            if let Err(err) = std::fs::remove_file(&endpoint.sentinel_path) {
+                warn!(%session_id, ?err, "Failed to remove stale sentinel");
             }
             return;
         }
     };
 
     let tracked = TrackedSession {
-        socket_path: connection.socket_path.clone(),
+        endpoint: connection.endpoint.clone(),
         info: connection.info,
         events: Vec::new(),
         client: connection.client,
@@ -450,7 +427,7 @@ async fn session_events_sse(
             }
         }
 
-        let mut sse_stream = match open_sse_stream(&client).await {
+        let mut sse_stream = match client.open_event_stream().await {
             Ok(s) => s,
             Err(err) => {
                 warn!(?err, "Failed to open SSE stream for proxy");
@@ -553,28 +530,28 @@ async fn list_operator_sessions(
 }
 
 async fn kill_session(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let (client, socket_path) = {
+    let (client, sentinel_path) = {
         let sessions = state.sessions.read().await;
         match sessions.get(&id) {
-            Some(session) => (session.client.clone(), session.socket_path.clone()),
+            Some(session) => (
+                session.client.clone(),
+                session.endpoint.sentinel_path.clone(),
+            ),
             None => return StatusCode::NOT_FOUND.into_response(),
         }
     };
 
-    match client.post("http://localhost/kill").send().await {
-        Ok(resp) => {
-            let val: serde_json::Value = resp.json().await.unwrap_or_else(|err| {
-                warn!(?err, "Failed to parse kill response body");
-                serde_json::json!({"status": "ok"})
-            });
-
-            // Clean up socket file and remove session from tracking
-            if let Err(err) = std::fs::remove_file(&socket_path) {
-                warn!(%id, ?err, "Failed to remove session socket after kill");
+    match client.kill().await {
+        Ok(()) => {
+            // Clean up the sentinel file (the socket on unix; the marker on windows) and
+            // remove the session from local tracking. The producer also removes the sentinel
+            // on shutdown via its own Drop guard, so this is best-effort.
+            if let Err(err) = std::fs::remove_file(&sentinel_path) {
+                warn!(%id, ?err, "Failed to remove session sentinel after kill");
             }
             remove_session(&id, &state).await;
 
-            axum::Json(val).into_response()
+            axum::Json(serde_json::json!({"status": "ok"})).into_response()
         }
         Err(err) => {
             error!(?err, "Failed to proxy kill request");
@@ -721,19 +698,19 @@ fn start_filesystem_watcher(
         let _watcher = watcher;
         while let Some(event) = watcher_rx.recv().await {
             for path in &event.paths {
-                if path.extension().and_then(|e| e.to_str()) != Some("sock") {
+                if path.extension().and_then(|e| e.to_str()) != Some(SESSION_SENTINEL_EXTENSION) {
                     continue;
                 }
 
-                let session_id = match path.file_stem().and_then(|s| s.to_str()) {
-                    Some(s) => s.to_owned(),
-                    None => continue,
+                let Some(endpoint) = SessionEndpoint::from_sentinel(path) else {
+                    continue;
                 };
+                let session_id = endpoint.session_id.clone();
 
                 match event.kind {
                     EventKind::Create(_) => {
                         tokio::time::sleep(Duration::from_millis(100)).await;
-                        add_session(session_id, path.clone(), state.clone()).await;
+                        add_session(session_id, endpoint, state.clone()).await;
                     }
                     EventKind::Remove(_) => {
                         remove_session(&session_id, &state).await;
@@ -894,7 +871,152 @@ fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Returns the path to the UI token file, `~/.mirrord/token`.
+///
+/// The running `mirrord ui` writes its auth token here so a second invocation can read it back and
+/// print a working URL. This file is never locked — on Windows an exclusive lock is mandatory and
+/// would stop the second process from reading it — so mutual exclusion lives in a separate lock
+/// file (see [`lock_file_path`]).
+fn token_file_path() -> Option<PathBuf> {
+    home::home_dir().map(|home| home.join(".mirrord").join("token"))
+}
+
+/// Returns the path to the UI lock file, `~/.mirrord/ui.lock`.
+///
+/// A running `mirrord ui` holds an exclusive lock on this file. The lock — released by the OS even
+/// on a hard kill — is how a second invocation detects that one is already running. It is kept
+/// separate from the token file so the token stays freely readable on all platforms.
+fn lock_file_path() -> Option<PathBuf> {
+    home::home_dir().map(|home| home.join(".mirrord").join("ui.lock"))
+}
+
+/// Keeps the lock file open and exclusively locked for as long as the UI server runs.
+///
+/// Dropping the guard removes the token file, signalling that the UI is no longer running. A hard
+/// kill skips this [`Drop`] and leaves the token file behind, but the OS releases the lock on
+/// process exit, so the next invocation still sees the previous instance is gone, reclaims the
+/// lock, and overwrites the stale token.
+struct TokenFileGuard {
+    /// Held open to keep the exclusive lock; the lock file itself is left in place (removing it
+    /// while the handle is open is racy and a leftover empty file is harmless — the next run
+    /// re-locks it). The lock releases when this handle closes, including on a hard kill.
+    lock_file: File,
+    token_path: PathBuf,
+}
+
+impl Drop for TokenFileGuard {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_file(&self.token_path) {
+            warn!(?err, path = %self.token_path.display(), "Failed to remove UI token file");
+        }
+        let _ = FileExt::unlock(&self.lock_file);
+    }
+}
+
+/// Result of trying to claim ownership of the UI lock.
+enum TokenClaim {
+    /// No other `mirrord ui` was running; we now hold the lock and published `token`.
+    Claimed {
+        guard: TokenFileGuard,
+        token: String,
+    },
+    /// Another `mirrord ui` is already running; `token` is the one it published.
+    AlreadyRunning { token: String },
+}
+
+/// Tries to become the single running `mirrord ui` instance by taking an exclusive lock on the
+/// lock file. If another instance already holds it, reads back the token it published.
+fn claim_token_file() -> Result<TokenClaim, CliError> {
+    let lock_path = lock_file_path()
+        .ok_or_else(|| CliError::UiError("could not determine home directory".to_owned()))?;
+    let token_path = token_file_path()
+        .ok_or_else(|| CliError::UiError("could not determine home directory".to_owned()))?;
+    claim_token_file_at(lock_path, token_path)
+}
+
+fn claim_token_file_at(lock_path: PathBuf, token_path: PathBuf) -> Result<TokenClaim, CliError> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| CliError::UiError(format!("failed to create mirrord directory: {e}")))?;
+    }
+
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| CliError::UiError(format!("failed to open lock file: {e}")))?;
+
+    if !lock_file
+        .try_lock_exclusive()
+        .map_err(|e| CliError::UiError(format!("failed to lock lock file: {e}")))?
+    {
+        let token = std::fs::read_to_string(&token_path)
+            .map_err(|e| CliError::UiError(format!("failed to read token file: {e}")))?;
+        return Ok(TokenClaim::AlreadyRunning {
+            token: token.trim().to_owned(),
+        });
+    }
+
+    let token_bytes: [u8; 32] = rand::rng().random();
+    let token = hex::encode(token_bytes);
+    std::fs::write(&token_path, &token)
+        .map_err(|e| CliError::UiError(format!("failed to write token file: {e}")))?;
+
+    Ok(TokenClaim::Claimed {
+        guard: TokenFileGuard {
+            lock_file,
+            token_path,
+        },
+        token,
+    })
+}
+
+/// Outcome of [`setup_ui`].
+pub enum UiSetup {
+    /// This invocation owns the UI; `server` runs it and `url` opens it.
+    Started {
+        server: futures::future::BoxFuture<'static, Result<(), CliError>>,
+        url: String,
+    },
+    /// Another `mirrord ui` is already running; `url` opens the existing instance.
+    AlreadyRunning { url: String },
+}
+
 pub async fn ui_command(args: UiArgs) -> Result<(), CliError> {
+    match setup_ui(args.port).await? {
+        UiSetup::AlreadyRunning { url } => {
+            eprintln!();
+            eprintln!("  mirrord session monitor is already running");
+            eprintln!("    Web UI:             {url}");
+            eprintln!();
+            Ok(())
+        }
+        UiSetup::Started { server, url } => {
+            if let Err(err) = opener::open(&url) {
+                warn!(?err, "Failed to open browser");
+            }
+
+            eprintln!();
+            eprintln!("  mirrord session monitor");
+            eprintln!("    Web UI:             {url}");
+            eprintln!();
+
+            server.await
+        }
+    }
+}
+
+pub async fn setup_ui(port: u16) -> Result<UiSetup, CliError> {
+    let (guard, token) = match claim_token_file()? {
+        TokenClaim::AlreadyRunning { token } => {
+            let url = format!("http://{}:{port}?token={token}", Ipv4Addr::LOCALHOST);
+            return Ok(UiSetup::AlreadyRunning { url });
+        }
+        TokenClaim::Claimed { guard, token } => (guard, token),
+    };
+
     let sessions_dir = sessions_dir()
         .ok_or_else(|| CliError::UiError("could not determine home directory".to_owned()))?;
 
@@ -902,10 +1024,6 @@ pub async fn ui_command(args: UiArgs) -> Result<(), CliError> {
         .map_err(|e| CliError::UiError(format!("failed to create sessions directory: {e}")))?;
 
     let (notify_tx, _) = broadcast::channel::<SessionNotification>(256);
-
-    // Generate auth token for this UI server instance
-    let token_bytes: [u8; 32] = rand::rng().random();
-    let token = hex::encode(token_bytes);
 
     let state = Arc::new(AppState {
         sessions: RwLock::new(HashMap::new()),
@@ -923,7 +1041,7 @@ pub async fn ui_command(args: UiArgs) -> Result<(), CliError> {
 
     let app = build_router(state);
 
-    let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), args.port);
+    let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| CliError::UiError(format!("failed to bind to {addr}: {e}")))?;
@@ -933,20 +1051,15 @@ pub async fn ui_command(args: UiArgs) -> Result<(), CliError> {
         .map_err(|e| CliError::UiError(format!("failed to get listener address: {e}")))?;
     let url = format!("http://{addr}?token={token}");
 
-    eprintln!();
-    eprintln!("  mirrord session monitor");
-    eprintln!("    Web UI:             {url}");
-    eprintln!();
+    let server = Box::pin(async move {
+        // Held until the server stops so the token file is removed on graceful shutdown.
+        let _guard = guard;
+        axum::serve(listener, app)
+            .await
+            .map_err(|e| CliError::UiError(format!("server error: {e}")))
+    });
 
-    if let Err(err) = opener::open(&url) {
-        warn!(?err, "Failed to open browser");
-    }
-
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| CliError::UiError(format!("server error: {e}")))?;
-
-    Ok(())
+    Ok(UiSetup::Started { server, url })
 }
 
 #[cfg(test)]
@@ -1163,6 +1276,80 @@ mod tests {
             response.headers().get(header::SET_COOKIE).is_some(),
             "cookie must be set on the first authenticated request, even if the body is 404"
         );
+    }
+
+    mod token_file {
+        use super::*;
+
+        fn paths(dir: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+            (dir.path().join("ui.lock"), dir.path().join("token"))
+        }
+
+        /// The first claim takes the lock and writes a fresh token to the token file.
+        #[test]
+        fn first_claim_succeeds_and_writes_token() {
+            let dir = tempfile::tempdir().unwrap();
+            let (lock, token_path) = paths(&dir);
+
+            let TokenClaim::Claimed { guard, token } =
+                claim_token_file_at(lock, token_path.clone()).unwrap()
+            else {
+                panic!("first claim should succeed");
+            };
+
+            assert!(!token.is_empty());
+            assert_eq!(std::fs::read_to_string(&token_path).unwrap(), token);
+            drop(guard);
+        }
+
+        /// While one claim holds the lock, a second claim reports the UI is already running and
+        /// hands back the same token, so the caller can build a working URL.
+        #[test]
+        fn second_claim_while_held_returns_already_running_with_same_token() {
+            let dir = tempfile::tempdir().unwrap();
+            let (lock, token_path) = paths(&dir);
+
+            let TokenClaim::Claimed { guard, token } =
+                claim_token_file_at(lock.clone(), token_path.clone()).unwrap()
+            else {
+                panic!("first claim should succeed");
+            };
+
+            match claim_token_file_at(lock, token_path).unwrap() {
+                TokenClaim::AlreadyRunning { token: seen } => assert_eq!(seen, token),
+                TokenClaim::Claimed { .. } => panic!("second claim should see the lock held"),
+            }
+
+            drop(guard);
+        }
+
+        /// Dropping the guard removes the token file and releases the lock, so a later invocation
+        /// claims it fresh — this is how a clean shutdown signals the UI is gone.
+        #[test]
+        fn dropping_guard_removes_file_and_allows_reclaim() {
+            let dir = tempfile::tempdir().unwrap();
+            let (lock, token_path) = paths(&dir);
+
+            let TokenClaim::Claimed {
+                guard,
+                token: first,
+            } = claim_token_file_at(lock.clone(), token_path.clone()).unwrap()
+            else {
+                panic!("first claim should succeed");
+            };
+            drop(guard);
+            assert!(
+                !token_path.exists(),
+                "guard drop should remove the token file"
+            );
+
+            let TokenClaim::Claimed { token: second, .. } =
+                claim_token_file_at(lock, token_path).unwrap()
+            else {
+                panic!("reclaim after drop should succeed");
+            };
+            assert_ne!(first, second, "a reclaim should publish a fresh token");
+        }
     }
 
     mod operator_sessions {

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use kube::CustomResource;
 use mirrord_config::feature::database_branches::{
     BranchItemCopyConfig, MongodbBranchCopyConfig, MssqlBranchCopyConfig, MysqlBranchCopyConfig,
-    PgBranchCopyConfig, PgIamAuthConfig,
+    PgBranchCopyConfig, PgIamAuthConfig, RedisBranchCopyConfig,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,9 @@ pub struct BranchDatabaseSpec {
     /// MSSQL-specific options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mssql_options: Option<MssqlOptions>,
+    /// Redis-specific options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redis_options: Option<RedisOptions>,
 }
 
 /// Validated dialect configuration extracted from a [`BranchDatabaseSpec`].
@@ -61,6 +64,7 @@ pub enum DialectConfig {
     Mysql(Box<MysqlOptions>),
     Mongodb(Box<MongodbOptions>),
     Mssql(Box<MssqlOptions>),
+    Redis(Box<RedisOptions>),
 }
 
 /// Simple discriminant enum for dialect matching without carrying option data.
@@ -72,6 +76,7 @@ pub enum DatabaseDialect {
     Mysql,
     Mongodb,
     Mssql,
+    Redis,
     #[serde(other)]
     Unknown,
 }
@@ -83,6 +88,7 @@ impl DatabaseDialect {
             Self::Mysql => "MySQL",
             Self::Mongodb => "MongoDB",
             Self::Mssql => "MSSQL",
+            Self::Redis => "Redis",
             Self::Unknown => "Unknown",
         }
     }
@@ -108,6 +114,7 @@ impl DialectConfig {
             Self::Mysql(_) => DatabaseDialect::Mysql,
             Self::Mongodb(_) => DatabaseDialect::Mongodb,
             Self::Mssql(_) => DatabaseDialect::Mssql,
+            Self::Redis(_) => DatabaseDialect::Redis,
         }
     }
 }
@@ -115,11 +122,11 @@ impl DialectConfig {
 #[derive(Debug, thiserror::Error)]
 pub enum DialectValidationError {
     #[error(
-        "exactly one of postgresOptions, mysqlOptions, mongodbOptions, or mssqlOptions must be set, but none were"
+        "exactly one of postgresOptions, mysqlOptions, mongodbOptions, mssqlOptions, or redisOptions must be set, but none were"
     )]
     NoneSet,
     #[error(
-        "exactly one of postgresOptions, mysqlOptions, mongodbOptions, or mssqlOptions must be set, but multiple were"
+        "exactly one of postgresOptions, mysqlOptions, mongodbOptions, mssqlOptions, or redisOptions must be set, but multiple were"
     )]
     MultipleSet,
 }
@@ -141,6 +148,9 @@ pub struct PostgresOptions {
 pub struct MysqlOptions {
     #[serde(default)]
     pub copy: SqlBranchCopyConfig,
+    /// IAM auth config for cloud-managed databases (RDS, Cloud SQL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iam_auth: Option<IamAuthConfig>,
 }
 
 /// MySQL-specific branch options.
@@ -157,6 +167,14 @@ pub struct MssqlOptions {
 pub struct MongodbOptions {
     #[serde(default)]
     pub copy: MongodbCopySpec,
+}
+
+/// Redis-specific branch options.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisOptions {
+    #[serde(default)]
+    pub copy: RedisCopySpec,
 }
 
 /// Read-only view of the common fields shared by all dialects.
@@ -186,6 +204,9 @@ impl BranchDatabaseSpec {
             self.mssql_options
                 .as_ref()
                 .map(|v| DialectConfig::Mssql(Box::new(v.clone()))),
+            self.redis_options
+                .as_ref()
+                .map(|v| DialectConfig::Redis(Box::new(v.clone()))),
         ]
         .into_iter()
         .flatten();
@@ -216,6 +237,10 @@ pub struct SqlBranchCopyConfig {
     /// Per-table copy filters. Only compatible with Empty and Schema modes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub items: Option<BTreeMap<String, ItemCopyConfig>>,
+    /// Arguments passed to the database dump tool. When this field is set,
+    /// it replaces the operator's dump defaults. An empty list means no dump args.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump_args: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, strum_macros::AsRefStr)]
@@ -232,6 +257,7 @@ impl Default for SqlBranchCopyConfig {
         Self {
             mode: SqlBranchCopyMode::Empty,
             items: None,
+            dump_args: None,
         }
     }
 }
@@ -257,6 +283,31 @@ impl Default for MongodbCopySpec {
         Self {
             mode: MongodbBranchCopyMode::Empty,
             items: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisCopySpec {
+    pub mode: RedisBranchCopyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patterns: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, strum_macros::AsRefStr)]
+#[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "lowercase")]
+pub enum RedisBranchCopyMode {
+    Empty,
+    All,
+}
+
+impl Default for RedisCopySpec {
+    fn default() -> Self {
+        Self {
+            mode: RedisBranchCopyMode::Empty,
+            patterns: None,
         }
     }
 }
@@ -300,17 +351,20 @@ impl From<&PgIamAuthConfig> for IamAuthConfig {
 impl From<PgBranchCopyConfig> for SqlBranchCopyConfig {
     fn from(config: PgBranchCopyConfig) -> Self {
         match config {
-            PgBranchCopyConfig::Empty { tables } => SqlBranchCopyConfig {
+            PgBranchCopyConfig::Empty { tables, dump_args } => SqlBranchCopyConfig {
                 mode: SqlBranchCopyMode::Empty,
                 items: convert_item_copy_configs(tables),
+                dump_args,
             },
-            PgBranchCopyConfig::Schema { tables } => SqlBranchCopyConfig {
+            PgBranchCopyConfig::Schema { tables, dump_args } => SqlBranchCopyConfig {
                 mode: SqlBranchCopyMode::Schema,
                 items: convert_item_copy_configs(tables),
+                dump_args,
             },
-            PgBranchCopyConfig::All => SqlBranchCopyConfig {
+            PgBranchCopyConfig::All { dump_args } => SqlBranchCopyConfig {
                 mode: SqlBranchCopyMode::All,
                 items: None,
+                dump_args,
             },
         }
     }
@@ -319,17 +373,20 @@ impl From<PgBranchCopyConfig> for SqlBranchCopyConfig {
 impl From<MysqlBranchCopyConfig> for SqlBranchCopyConfig {
     fn from(config: MysqlBranchCopyConfig) -> Self {
         match config {
-            MysqlBranchCopyConfig::Empty { tables } => SqlBranchCopyConfig {
+            MysqlBranchCopyConfig::Empty { tables, dump_args } => SqlBranchCopyConfig {
                 mode: SqlBranchCopyMode::Empty,
                 items: convert_item_copy_configs(tables),
+                dump_args,
             },
-            MysqlBranchCopyConfig::Schema { tables } => SqlBranchCopyConfig {
+            MysqlBranchCopyConfig::Schema { tables, dump_args } => SqlBranchCopyConfig {
                 mode: SqlBranchCopyMode::Schema,
                 items: convert_item_copy_configs(tables),
+                dump_args,
             },
-            MysqlBranchCopyConfig::All => SqlBranchCopyConfig {
+            MysqlBranchCopyConfig::All { dump_args } => SqlBranchCopyConfig {
                 mode: SqlBranchCopyMode::All,
                 items: None,
+                dump_args,
             },
         }
     }
@@ -341,14 +398,17 @@ impl From<MssqlBranchCopyConfig> for SqlBranchCopyConfig {
             MssqlBranchCopyConfig::Empty { tables } => SqlBranchCopyConfig {
                 mode: SqlBranchCopyMode::Empty,
                 items: convert_item_copy_configs(tables),
+                dump_args: None,
             },
             MssqlBranchCopyConfig::Schema { tables } => SqlBranchCopyConfig {
                 mode: SqlBranchCopyMode::Schema,
                 items: convert_item_copy_configs(tables),
+                dump_args: None,
             },
             MssqlBranchCopyConfig::All => SqlBranchCopyConfig {
                 mode: SqlBranchCopyMode::All,
                 items: None,
+                dump_args: None,
             },
         }
     }
@@ -363,6 +423,21 @@ impl From<MongodbBranchCopyConfig> for MongodbCopySpec {
             MongodbBranchCopyConfig::All { collections } => MongodbCopySpec {
                 mode: MongodbBranchCopyMode::All,
                 items: convert_item_copy_configs(collections),
+            },
+        }
+    }
+}
+
+impl From<RedisBranchCopyConfig> for RedisCopySpec {
+    fn from(config: RedisBranchCopyConfig) -> Self {
+        match config {
+            RedisBranchCopyConfig::Empty => RedisCopySpec {
+                mode: RedisBranchCopyMode::Empty,
+                patterns: None,
+            },
+            RedisBranchCopyConfig::All { patterns } => RedisCopySpec {
+                mode: RedisBranchCopyMode::All,
+                patterns: patterns.filter(|pattern| !pattern.is_empty()),
             },
         }
     }
@@ -383,5 +458,39 @@ impl From<BranchItemCopyConfig> for ItemCopyConfig {
         ItemCopyConfig {
             filter: config.filter,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_copy_config_preserves_pg_dump_args() {
+        let copy = SqlBranchCopyConfig::from(PgBranchCopyConfig::Schema {
+            tables: None,
+            dump_args: Some(vec!["--no-comments".to_owned()]),
+        });
+
+        assert!(matches!(copy.mode, SqlBranchCopyMode::Schema));
+        assert!(copy.items.is_none());
+        assert_eq!(copy.dump_args, Some(vec!["--no-comments".to_owned()]));
+    }
+
+    #[test]
+    fn sql_copy_config_preserves_mysql_empty_dump_args() {
+        let copy = SqlBranchCopyConfig::from(MysqlBranchCopyConfig::Empty {
+            tables: Some(BTreeMap::from([(
+                "users".to_owned(),
+                BranchItemCopyConfig {
+                    filter: Some("active = true".to_owned()),
+                },
+            )])),
+            dump_args: Some(vec![]),
+        });
+
+        assert!(matches!(copy.mode, SqlBranchCopyMode::Empty));
+        assert!(copy.items.is_some());
+        assert_eq!(copy.dump_args, Some(vec![]));
     }
 }

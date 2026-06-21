@@ -10,7 +10,7 @@ use mirrord_config::{
     LayerConfig, MIRRORD_LAYER_INTPROXY_ADDR, config::ConfigContext,
     external_proxy::MIRRORD_EXTPROXY_TLS_SERVER_NAME,
 };
-use mirrord_progress::Progress;
+use mirrord_progress::{Progress, messages::SESSION_READY_MESSAGE};
 use mirrord_tls_util::SecureChannelSetup;
 pub use sidecar::IntproxySidecarError;
 use tokio::process::Command;
@@ -114,6 +114,7 @@ async fn create_config_and_analytics<P: Progress>(
         ExecutionKind::Container,
         watch,
         user_data.machine_id(),
+        Some(config.key.as_str().to_owned()),
     );
 
     let result = config.verify(&mut cfg_context);
@@ -315,7 +316,7 @@ pub(crate) async fn container_command<P: Progress>(
             ));
         }
         None => {
-            progress.success(None);
+            progress.success(Some(SESSION_READY_MESSAGE));
 
             let mut runtime_command = Command::new(&binary);
             runtime_command
